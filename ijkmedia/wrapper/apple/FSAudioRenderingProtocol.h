@@ -55,6 +55,13 @@ typedef void (*FSAudioCallback) (void *userdata, uint8_t * stream, int len);
 - (void)setPlaybackVolume:(float)playbackVolume;
 - (double)get_latency_seconds;
 
+/// 音频输出通路是否存活（render callback 仍在被系统驱动）。
+/// 实现方以单调钟心跳判断；未实现时调用方应视为存活。
+/// 用途：实时流下 read_thread 据此停止喂包，避免输出停摆时包队列
+/// 堆积触发 [RealtimeDrop] flush 造成花屏。
+@optional
+@property (nonatomic, readonly, getter=isOutputAlive) BOOL outputAlive;
+
 @property (nonatomic, readonly) FSAudioSpec * spec;
 @property (nonatomic, assign) BOOL automaticallySetupAudioSession;
 

@@ -150,3 +150,12 @@ int SDL_AoutGetAudioPerSecondCallBacks(SDL_Aout *aout)
     }
     return SDL_AUDIO_MAX_CALLBACKS_PER_SEC;
 }
+
+int SDL_AoutIsOutputAlive(SDL_Aout *aout)
+{
+    if (aout && aout->func_is_output_alive) {
+        return aout->func_is_output_alive(aout);
+    }
+    // 未实现该查询的平台视为输出永远存活，保持既有行为
+    return 1;
+}

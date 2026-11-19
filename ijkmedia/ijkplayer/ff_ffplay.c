@@ -29,6 +29,9 @@
  */
 
 #include "config.h"
+/* 组件开关（CONFIG_RTSP_DEMUXER 等）在 libffmpeg/config_components.h；
+   缺它会使 read_thread 的 rtsp 暂停分支被编译掉，实时流暂停期间队列无限堆积 */
+#include "libffmpeg/config_components.h"
 #include <math.h>
 #include <limits.h>
 #include <signal.h>
@@ -4782,6 +4785,26 @@ static int read_thread(void *arg)
         } else {
             is->eof = 0;
 
+            // 实时流：消费端停摆（音频输出被系统压制 / 播放器被暂停）时，
+            // 继续喂包只会让队列以实时速度堆积，进而在下方触发
+            // [RealtimeDrop] flush → 花屏。此时停止喂包等待恢复：
+            // - 音频输出停摆：等 aout 自愈（心跳恢复 → isOutputAlive 为真）
+            // - 暂停：恢复播放后自动续喂
+            // 两种状态下 flush 都不会发生
+            int feed_stop = 0;
+            if (is->realtime && is->paused && !is->step) {
+                feed_stop = 1;
+            } else if (is->realtime && !SDL_AoutIsOutputAlive(ffp->aout)) {
+                feed_stop = 1;
+            }
+            if (feed_stop) {
+                av_packet_unref(pkt);
+                SDL_LockMutex(wait_mutex);
+                SDL_CondWaitTimeout(is->continue_read_thread, wait_mutex, 100);
+                SDL_UnlockMutex(wait_mutex);
+                continue;
+            }
+
             // 实时流：packet queue 堆积超过阈值时 flush 旧包跳到实时边缘
             if (is->realtime) {
                 double audio_q_dur_ms = 0, video_q_dur_ms = 0;
@@ -5695,6 +5718,16 @@ int ffp_is_paused_l(FFPlayer *ffp)
         return 1;
 
     return is->paused;
+}
+
+int ffp_is_realtime_l(FFPlayer *ffp)
+{
+    assert(ffp);
+    VideoState *is = ffp->is;
+    if (!is)
+        return 0;
+
+    return is->realtime;
 }
 
 int ffp_stop_l(FFPlayer *ffp)

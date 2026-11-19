@@ -633,6 +633,15 @@ long ijkmp_get_playable_duration(IjkMediaPlayer *mp)
     return retval;
 }
 
+int ijkmp_is_realtime(IjkMediaPlayer *mp)
+{
+    assert(mp);
+    pthread_mutex_lock(&mp->mutex);
+    int retval = mp->ffplayer ? ffp_is_realtime_l(mp->ffplayer) : 0;
+    pthread_mutex_unlock(&mp->mutex);
+    return retval;
+}
+
 void ijkmp_set_loop(IjkMediaPlayer *mp, int loop)
 {
     assert(mp);

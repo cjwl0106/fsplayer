@@ -52,6 +52,8 @@ struct SDL_Aout {
     void   (*func_set_playback_rate)(SDL_Aout *aout, float playbackRate);
     void   (*func_set_playback_volume)(SDL_Aout *aout, float playbackVolume);
     int    (*func_get_audio_persecond_callbacks)(SDL_Aout *aout);
+    // optional: 音频输出通路存活查询（apple only），NULL 视为存活
+    int    (*func_is_output_alive)(SDL_Aout *aout);
     //apple only
     void   (*func_set_controller)(SDL_Aout *aout, void* aoutController);
     void   (*func_set_automatically_setup_audio_session)(SDL_Aout *aout, bool automaticallySetupAudioSession);
@@ -70,6 +72,11 @@ void SDL_AoutFreeP(SDL_Aout **paout);
 double SDL_AoutGetLatencySeconds(SDL_Aout *aout);
 void   SDL_AoutSetDefaultLatencySeconds(SDL_Aout *aout, double latency);
 int    SDL_AoutGetAudioPerSecondCallBacks(SDL_Aout *aout);
+/// 音频输出通路是否存活（render callback 仍被系统驱动）。平台实现可选；
+/// 未实现或 aout 为 NULL 时返回 1（视为存活），调用方无需特殊处理。
+/// 实时流场景下 read_thread 据此停止喂包，避免输出停摆时包队列堆积
+/// 触发 [RealtimeDrop] flush 造成花屏。
+int    SDL_AoutIsOutputAlive(SDL_Aout *aout);
 
 // optional
 void   SDL_AoutSetPlaybackRate(SDL_Aout *aout, float playbackRate);
