@@ -2592,8 +2592,10 @@ static int audio_thread(void *arg)
                     if (behind > 0.04) {
                         is->audio_start_align_drop_count++;
                         is->audio_start_align_drop_dur += af->duration;
-                        av_log(NULL, AV_LOG_INFO, "audio start align: drop behind frame pts=%.3f, behind=%.3f, dropped=%d/%.2fs\n",
-                               af->pts, behind, is->audio_start_align_drop_count, is->audio_start_align_drop_dur);
+                        if (is->audio_start_align_drop_count == 1) {
+                            av_log(NULL, AV_LOG_INFO, "audio start align: dropping behind frames, first pts=%.3f, behind=%.3f (further drops silent)\n",
+                                   af->pts, behind);
+                        }
                         av_frame_unref(frame);
                         continue;
                     } else {
