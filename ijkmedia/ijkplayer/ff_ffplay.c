@@ -4161,11 +4161,27 @@ static void auto_decide_buffer_size(FFPlayer *ffp)
 static double max_buffer_size(FFPlayer *ffp)
 {
     double audio_delay = 0.0;
-    
+
     if (ffp->is) {
         audio_delay = ffp->is->audio_st ? get_clock_extral_delay(&ffp->is->audclk) : 0;
     }
     return ffp->dcc.max_buffer_size + fabs(audio_delay) * DEFAULT_QUEUE_SIZE;
+}
+
+/* 连接级致命错误：socket 已死，重试不可能成功。
+ * ETIMEDOUT/EAGAIN 等瞬时网络错误不在此列（可能自愈，保持原重试逻辑） */
+static int is_fatal_conn_error(int err)
+{
+    switch (err) {
+        case AVERROR(ENOTCONN):
+        case AVERROR(ECONNRESET):
+        case AVERROR(EPIPE):
+        case AVERROR(EIO):
+        case AVERROR(EBADF):
+            return 1;
+        default:
+            return 0;
+    }
 }
 
 /* this thread gets the stream from the disk or the network */
@@ -4188,6 +4204,7 @@ static int read_thread(void *arg)
     int64_t io_tick_counter = 0;
     int init_ijkmeta = 0;
     int64_t icy_last_update_time = 0;
+    int fatal_conn_error_notified = 0; /* 连接级致命错误只上报一次，防重复 FFP_MSG_ERROR */
     
     if (!wait_mutex) {
         av_log(NULL, AV_LOG_FATAL, "SDL_CreateMutex(): %s\n", SDL_GetError());
@@ -4756,6 +4773,23 @@ static int read_thread(void *arg)
                 // break;
             } else {
                 ffp->error = 0;
+            }
+            // 连接级致命错误（socket 已死：ENOTCONN/ECONNRESET/EPIPE/EIO/EBADF，
+            // RTSP-TCP 直读 socket 不经 ic->pb，pb_error 感知不到）：立即上报
+            // FFP_MSG_ERROR 让上层触发重连。否则 read_thread 会以 10ms 周期
+            // 无限重试死 socket，每次失败都打一条 "Failed reading RTSP data"
+            // WARN（断连到上层断流看门狗兜底可达上万条刷屏日志）。
+            // 上报一次后挂起线程等上层 destroy/play 重置，不再空转刷日志。
+            if (!pb_eof && !pb_error && is->realtime && is_fatal_conn_error(ret)) {
+                if (!fatal_conn_error_notified) {
+                    fatal_conn_error_notified = 1;
+                    av_log(ffp, AV_LOG_ERROR, "realtime stream fatal connection error: %s, notify upper layer to reconnect\n", av_err2str(ret));
+                    ffp_notify_msg2(ffp, FFP_MSG_ERROR, ret);
+                }
+                SDL_LockMutex(wait_mutex);
+                SDL_CondWaitTimeout(is->continue_read_thread, wait_mutex, 1000);
+                SDL_UnlockMutex(wait_mutex);
+                continue;
             }
             if (is->eof) {
                 ffp_toggle_buffering(ffp, 0);
