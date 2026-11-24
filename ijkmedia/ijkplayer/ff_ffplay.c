@@ -4824,13 +4824,19 @@ static int read_thread(void *arg)
             // 实时流：消费端停摆（音频输出被系统压制 / 播放器被暂停）时，
             // 继续喂包只会让队列以实时速度堆积，进而在下方触发
             // [RealtimeDrop] flush → 花屏。此时停止喂包等待恢复：
-            // - 音频输出停摆：等 aout 自愈（心跳恢复 → isOutputAlive 为真）
-            // - 暂停：恢复播放后自动续喂
+            // - 音频输出停摆：只丢音频包（unref），等 aout 自愈（心跳恢复 →
+            //   isOutputAlive 为真）后自动续喂。视频包照常入队：后台 + PiP
+            //   场景视频仍被 sample buffer renderer 消费，整体断喂会让 PiP
+            //   画面定格，进而被上层「playableDuration 停滞」断流检测误杀；
+            //   纯后台无 PiP 时视频无人消费，下方 [RealtimeDrop] 溢出阀兜底。
+            // - 暂停：恢复播放后自动续喂（此时视频也无人消费，整体断喂）
             // 两种状态下 flush 都不会发生
             int feed_stop = 0;
             if (is->realtime && is->paused && !is->step) {
                 feed_stop = 1;
-            } else if (is->realtime && !SDL_AoutIsOutputAlive(ffp->aout)) {
+            } else if (is->realtime && !SDL_AoutIsOutputAlive(ffp->aout)
+                       && pkt->stream_index == is->audio_stream) {
+                // 仅音频包丢弃；视频包落到下方正常入队
                 feed_stop = 1;
             }
             if (feed_stop) {
