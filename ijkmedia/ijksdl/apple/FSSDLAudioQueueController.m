@@ -28,6 +28,7 @@
 #import "FSSDLAudioKit.h"
 #import "ijksdl_log.h"
 #import <AVFoundation/AVFoundation.h>
+#import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>  /* CACurrentMediaTime，输出停摆心跳用单调钟 */
 #include "ijksdl/ijksdl_aout.h"
 #include <libavutil/log.h>
@@ -164,7 +165,11 @@
 /// 订阅 audio session 事件通知（第二道保险；FSPlayer 层已有中断处理，
 /// 此层仅在 wrapper 未处理/未注册时生效，恢复前有心跳门槛，通路正常时
 /// 是 no-op）：
-/// - 来电/Siri 中断：Interruption（ended + shouldResume 时恢复）
+/// - 来电/Siri 中断：Interruption（ended 时恢复，不要求 shouldResume：
+///   「其他 App 抢占音频后自己退后台」等场景 ended 不带 shouldResume 标志，
+///   系统不会再补发，不恢复则心跳永久停摆）
+/// - 回前台：didBecomeActive 时恢复（对方 App 带音频在后台持续播放时，
+///   interruption ended 通知可能整条不来，回前台是最后一个可靠的恢复时机）
 /// - mediaserverd 重启：MediaServicesWereReset（AudioQueue 已整体失效，
 ///   停摆检测救不了它——对死掉的 queue 调 Stop/Start 不会成功，必须整条
 ///   通知上层重建；此处仅重置心跳并重开 session）
@@ -183,12 +188,19 @@
         if (!strongSelf) return;
         UInt32 type = [note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntValue];
         if (type == AVAudioSessionInterruptionTypeEnded) {
-            UInt32 opts = [note.userInfo[AVAudioSessionInterruptionOptionKey] unsignedIntValue];
-            if (opts & AVAudioSessionInterruptionOptionShouldResume) {
-                ALOGI("FSSDLAudioQueue: interruption ended, recovering\n");
-                [strongSelf recoverIfStalled];
-            }
+            // 不再要求 shouldResume：recoverIfStalled 有心跳门槛，
+            // 通路正常时是 no-op，宽触发无副作用
+            ALOGI("FSSDLAudioQueue: interruption ended, recovering\n");
+            [strongSelf recoverIfStalled];
         }
+    }];
+
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification
+                    object:nil queue:nil
+               usingBlock:^(NSNotification *note) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf recoverIfStalled];
     }];
 
     [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification
