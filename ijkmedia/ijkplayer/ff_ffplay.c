@@ -4847,7 +4847,10 @@ static int read_thread(void *arg)
                 continue;
             }
 
-            // 实时流：packet queue 堆积超过阈值时 flush 旧包跳到实时边缘
+            // 实时流：packet queue 堆积超过阈值时 flush 旧包跳到实时边缘。
+            // 检查点放在视频关键帧到达时：flush 点天然落在 GOP 边界，flush 后
+            // 当前关键帧包带新 serial 正常入队，成为解码器重启点（IDR），
+            // 不会因丢参考帧而花屏。代价：堆积最长到 threshold + 一个 GOP。
             if (is->realtime) {
                 double audio_q_dur_ms = 0, video_q_dur_ms = 0;
                 if (is->audio_st && is->audio_st->time_base.den > 0 && is->audioq.nb_packets > 0)
@@ -4855,16 +4858,20 @@ static int read_thread(void *arg)
                 if (is->video_st && is->video_st->time_base.den > 0 && is->videoq.nb_packets > 0)
                     video_q_dur_ms = is->videoq.duration * av_q2d(is->video_st->time_base) * 1000;
 
-                if (audio_q_dur_ms > ffp->realtime_drop_threshold_ms || video_q_dur_ms > ffp->realtime_drop_threshold_ms) {
-                    av_log(ffp, AV_LOG_WARNING, "[RealtimeDrop] queue overflow: audio %.0f ms, video %.0f ms, flushing\n",
+                int overflow = audio_q_dur_ms > ffp->realtime_drop_threshold_ms ||
+                               video_q_dur_ms > ffp->realtime_drop_threshold_ms;
+                // flush 点 = 当前视频关键帧；纯音频流（无关键帧可等）退化为立即 flush
+                int flush_now = ((pkt->stream_index == is->video_stream &&
+                                  (pkt->flags & AV_PKT_FLAG_KEY)) || is->video_stream < 0);
+                if (overflow && flush_now) {
+                    av_log(ffp, AV_LOG_WARNING, "[RealtimeDrop] queue overflow: audio %.0f ms, video %.0f ms, flush at video keyframe\n",
                            audio_q_dur_ms, video_q_dur_ms);
                     if (is->audioq.nb_packets > 0)
                         packet_queue_flush(&is->audioq);
                     if (is->videoq.nb_packets > 0)
                         packet_queue_flush(&is->videoq);
-                    // flush 递增了 serial，当前 pkt 的 serial 已过时，丢弃并重新取包
-                    av_packet_unref(pkt);
-                    continue;
+                    // 不 continue、不 unref：当前关键帧包走下方正常入队，
+                    // packet_queue_put 自动以新 serial 打标，成为解码器重启点
                 }
             }
             
