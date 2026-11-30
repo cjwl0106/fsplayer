@@ -2490,7 +2490,11 @@ static int ijkff_audio_samples_callback(void *opaque, int16_t *samples, int samp
     int reason = [[[notification userInfo] valueForKey:AVAudioSessionInterruptionTypeKey] intValue];
     switch (reason) {
         case AVAudioSessionInterruptionTypeBegan: {
-            av_log(NULL, AV_LOG_DEBUG, "audioSessionInterrupt: begin\n");
+            // 打印中断原因，用于定位「播放中莫名暂停」的触发方
+            // （来电/Siri/其他 App 或本 App 其他音频组件）
+            av_log(NULL, AV_LOG_INFO, "audioSessionInterrupt: begin (reason=%u), state=%ld\n",
+                   [[[notification userInfo] valueForKey:AVAudioSessionInterruptionReasonKey] unsignedIntValue],
+                   (long)self.playbackState);
             switch (self.playbackState) {
                 case FSPlayerPlaybackStatePaused:
                 case FSPlayerPlaybackStateStopped:
@@ -2500,9 +2504,17 @@ static int ijkff_audio_samples_callback(void *opaque, int16_t *samples, int samp
                     _playingBeforeInterruption = YES;
                     break;
             }
+            // 实时流（监控摄像头等）不暂停：中断期间系统自行压制音频输出，
+            // 视频主时钟继续走到实时边缘，结束后自动恢复；暂停反而会让
+            // packet queue 以实时速度堆积，触发 [RealtimeDrop] flush（花屏）。
+            // 非实时流（点播）暂停，保持传统行为。
+            if (_mediaPlayer && ijkmp_is_realtime(_mediaPlayer)) {
+                break;
+            }
+            // Preserve lifecycle resume intent during a system audio interruption.
             if (_appPlaybackSuspended)
                 _playingBeforeInterruption = _resumePlaybackOnForeground;
-            // Preserve lifecycle resume intent during a system audio interruption.
+            // Bypass the public pause method: it would reset the resume intent above.
             if (_mediaPlayer)
                 ijkmp_pause(_mediaPlayer);
             @try {
@@ -2513,7 +2525,9 @@ static int ijkff_audio_samples_callback(void *opaque, int16_t *samples, int samp
             break;
         }
         case AVAudioSessionInterruptionTypeEnded: {
-            av_log(NULL, AV_LOG_DEBUG, "audioSessionInterrupt: end\n");
+            av_log(NULL, AV_LOG_INFO, "audioSessionInterrupt: end (shouldResume=%d)\n",
+                   ([[[notification userInfo] valueForKey:AVAudioSessionInterruptionOptionKey] unsignedIntValue]
+                    & AVAudioSessionInterruptionOptionShouldResume) != 0);
             [[AVAudioSession sharedInstance] setActive:YES error:nil];
             if (_playingBeforeInterruption) {
                 [self play];

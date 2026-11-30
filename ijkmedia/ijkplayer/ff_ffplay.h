@@ -56,6 +56,9 @@ int       ffp_start_from_l(FFPlayer *ffp, long msec);
 int       ffp_start_l(FFPlayer *ffp);
 int       ffp_pause_l(FFPlayer *ffp);
 int       ffp_is_paused_l(FFPlayer *ffp);
+/* 当前媒体是否为实时流（rtsp/rtmp 等探测结果），wrapper 层据此决定
+   audio session 中断时的处理策略；未 prepare 时返回 0 */
+int       ffp_is_realtime_l(FFPlayer *ffp);
 int       ffp_stop_l(FFPlayer *ffp);
 int       ffp_wait_stop_l(FFPlayer *ffp);
 

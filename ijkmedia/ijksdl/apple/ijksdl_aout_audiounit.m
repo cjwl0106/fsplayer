@@ -153,6 +153,16 @@ static int aout_get_persecond_callbacks(SDL_Aout *aout)
     return SDL_IOS_AUDIO_MAX_CALLBACKS_PER_SEC;
 }
 
+static int aout_is_output_alive(SDL_Aout *aout)
+{
+    SDL_Aout_Opaque *opaque = aout->opaque;
+    // 协议里 isOutputAlive 是 @optional，未实现时视为存活
+    if (!opaque->aoutController || ![opaque->aoutController respondsToSelector:@selector(isOutputAlive)]) {
+        return 1;
+    }
+    return [opaque->aoutController isOutputAlive] ? 1 : 0;
+}
+
 static void aout_free_l(SDL_Aout *aout)
 {
     if (!aout)
@@ -186,6 +196,7 @@ SDL_Aout *SDL_AoutIos_CreateForAudioUnit(void)
     aout->func_set_playback_volume = aout_set_playback_volume;
     aout->func_get_latency_seconds = auout_get_latency_seconds;
     aout->func_get_audio_persecond_callbacks = aout_get_persecond_callbacks;
+    aout->func_is_output_alive = aout_is_output_alive;
     aout->func_set_controller = aout_set_controller;
     aout->func_set_automatically_setup_audio_session = aout_set_automatically_setup_audio_session;
     return aout;

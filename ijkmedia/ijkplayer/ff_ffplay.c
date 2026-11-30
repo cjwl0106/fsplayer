@@ -29,6 +29,9 @@
  */
 
 #include "config.h"
+/* 组件开关（CONFIG_RTSP_DEMUXER 等）在 libffmpeg/config_components.h；
+   缺它会使 read_thread 的 rtsp 暂停分支被编译掉，实时流暂停期间队列无限堆积 */
+#include "libffmpeg/config_components.h"
 #include <math.h>
 #include <limits.h>
 #include <signal.h>
@@ -2583,8 +2586,10 @@ static int audio_thread(void *arg)
                     if (behind > 0.04) {
                         is->audio_start_align_drop_count++;
                         is->audio_start_align_drop_dur += af->duration;
-                        av_log(NULL, AV_LOG_INFO, "audio start align: drop behind frame pts=%.3f, behind=%.3f, dropped=%d/%.2fs\n",
-                               af->pts, behind, is->audio_start_align_drop_count, is->audio_start_align_drop_dur);
+                        if (is->audio_start_align_drop_count == 1) {
+                            av_log(NULL, AV_LOG_INFO, "audio start align: dropping behind frames, first pts=%.3f, behind=%.3f (further drops silent)\n",
+                                   af->pts, behind);
+                        }
                         av_frame_unref(frame);
                         continue;
                     } else {
@@ -4370,7 +4375,7 @@ static void auto_decide_buffer_size(FFPlayer *ffp)
 static double max_buffer_size(FFPlayer *ffp)
 {
     double audio_delay = 0.0;
-    
+
     if (ffp->is) {
         audio_delay = ffp->is->audio_st ? get_clock_extral_delay(&ffp->is->audclk) : 0;
     }
@@ -4380,7 +4385,7 @@ static double max_buffer_size(FFPlayer *ffp)
 static void subtile_update_ic(FFPlayer *ffp, VideoState *is, int *st_index) {
     if (is->video_st) {
         AVCodecParameters *codecpar = is->video_st->codecpar;
-        
+
         int v_width = codecpar->width;
         if (codecpar->sample_aspect_ratio.num > 0 && codecpar->sample_aspect_ratio.den > 0) {
             float ratio = 1.0 * codecpar->sample_aspect_ratio.num / codecpar->sample_aspect_ratio.den;
@@ -4393,6 +4398,22 @@ static void subtile_update_ic(FFPlayer *ffp, VideoState *is, int *st_index) {
             ff_sub_record_need_select_stream(is->ffSub, st_index[AVMEDIA_TYPE_SUBTITLE]);
             ffp_apply_subtitle_preference(ffp);
         }
+    }
+}
+
+/* 连接级致命错误：socket 已死，重试不可能成功。
+ * ETIMEDOUT/EAGAIN 等瞬时网络错误不在此列（可能自愈，保持原重试逻辑） */
+static int is_fatal_conn_error(int err)
+{
+    switch (err) {
+        case AVERROR(ENOTCONN):
+        case AVERROR(ECONNRESET):
+        case AVERROR(EPIPE):
+        case AVERROR(EIO):
+        case AVERROR(EBADF):
+            return 1;
+        default:
+            return 0;
     }
 }
 
@@ -4416,6 +4437,7 @@ static int read_thread(void *arg)
     int64_t io_tick_counter = 0;
     int init_ijkmeta = 0;
     int64_t icy_last_update_time = 0;
+    int fatal_conn_error_notified = 0; /* 连接级致命错误只上报一次，防重复 FFP_MSG_ERROR */
     
     if (!wait_mutex) {
         av_log(NULL, AV_LOG_FATAL, "SDL_CreateMutex(): %s\n", SDL_GetError());
@@ -4969,6 +4991,23 @@ static int read_thread(void *arg)
             } else {
                 ffp->error = 0;
             }
+            // 连接级致命错误（socket 已死：ENOTCONN/ECONNRESET/EPIPE/EIO/EBADF，
+            // RTSP-TCP 直读 socket 不经 ic->pb，pb_error 感知不到）：立即上报
+            // FFP_MSG_ERROR 让上层触发重连。否则 read_thread 会以 10ms 周期
+            // 无限重试死 socket，每次失败都打一条 "Failed reading RTSP data"
+            // WARN（断连到上层断流看门狗兜底可达上万条刷屏日志）。
+            // 上报一次后挂起线程等上层 destroy/play 重置，不再空转刷日志。
+            if (!pb_eof && !pb_error && is->realtime && is_fatal_conn_error(ret)) {
+                if (!fatal_conn_error_notified) {
+                    fatal_conn_error_notified = 1;
+                    av_log(ffp, AV_LOG_ERROR, "realtime stream fatal connection error: %s, notify upper layer to reconnect\n", av_err2str(ret));
+                    ffp_notify_msg2(ffp, FFP_MSG_ERROR, ret);
+                }
+                SDL_LockMutex(wait_mutex);
+                SDL_CondWaitTimeout(is->continue_read_thread, wait_mutex, 1000);
+                SDL_UnlockMutex(wait_mutex);
+                continue;
+            }
             if (is->eof) {
                 ffp_toggle_buffering(ffp, 0);
                 //SDL_Delay(100);
@@ -4997,7 +5036,36 @@ static int read_thread(void *arg)
         } else {
             is->eof = 0;
 
-            // 实时流：packet queue 堆积超过阈值时 flush 旧包跳到实时边缘
+            // 实时流：消费端停摆（音频输出被系统压制 / 播放器被暂停）时，
+            // 继续喂包只会让队列以实时速度堆积，进而在下方触发
+            // [RealtimeDrop] flush → 花屏。此时停止喂包等待恢复：
+            // - 音频输出停摆：只丢音频包（unref），等 aout 自愈（心跳恢复 →
+            //   isOutputAlive 为真）后自动续喂。视频包照常入队：后台 + PiP
+            //   场景视频仍被 sample buffer renderer 消费，整体断喂会让 PiP
+            //   画面定格，进而被上层「playableDuration 停滞」断流检测误杀；
+            //   纯后台无 PiP 时视频无人消费，下方 [RealtimeDrop] 溢出阀兜底。
+            // - 暂停：恢复播放后自动续喂（此时视频也无人消费，整体断喂）
+            // 两种状态下 flush 都不会发生
+            int feed_stop = 0;
+            if (is->realtime && is->paused && !is->step) {
+                feed_stop = 1;
+            } else if (is->realtime && !SDL_AoutIsOutputAlive(ffp->aout)
+                       && pkt->stream_index == is->audio_stream) {
+                // 仅音频包丢弃；视频包落到下方正常入队
+                feed_stop = 1;
+            }
+            if (feed_stop) {
+                av_packet_unref(pkt);
+                SDL_LockMutex(wait_mutex);
+                SDL_CondWaitTimeout(is->continue_read_thread, wait_mutex, 100);
+                SDL_UnlockMutex(wait_mutex);
+                continue;
+            }
+
+            // 实时流：packet queue 堆积超过阈值时 flush 旧包跳到实时边缘。
+            // 检查点放在视频关键帧到达时：flush 点天然落在 GOP 边界，flush 后
+            // 当前关键帧包带新 serial 正常入队，成为解码器重启点（IDR），
+            // 不会因丢参考帧而花屏。代价：堆积最长到 threshold + 一个 GOP。
             if (is->realtime) {
                 double audio_q_dur_ms = 0, video_q_dur_ms = 0;
                 if (is->audio_st && is->audio_st->time_base.den > 0 && is->audioq.nb_packets > 0)
@@ -5005,16 +5073,20 @@ static int read_thread(void *arg)
                 if (is->video_st && is->video_st->time_base.den > 0 && is->videoq.nb_packets > 0)
                     video_q_dur_ms = is->videoq.duration * av_q2d(is->video_st->time_base) * 1000;
 
-                if (audio_q_dur_ms > ffp->realtime_drop_threshold_ms || video_q_dur_ms > ffp->realtime_drop_threshold_ms) {
-                    av_log(ffp, AV_LOG_WARNING, "[RealtimeDrop] queue overflow: audio %.0f ms, video %.0f ms, flushing\n",
+                int overflow = audio_q_dur_ms > ffp->realtime_drop_threshold_ms ||
+                               video_q_dur_ms > ffp->realtime_drop_threshold_ms;
+                // flush 点 = 当前视频关键帧；纯音频流（无关键帧可等）退化为立即 flush
+                int flush_now = ((pkt->stream_index == is->video_stream &&
+                                  (pkt->flags & AV_PKT_FLAG_KEY)) || is->video_stream < 0);
+                if (overflow && flush_now) {
+                    av_log(ffp, AV_LOG_WARNING, "[RealtimeDrop] queue overflow: audio %.0f ms, video %.0f ms, flush at video keyframe\n",
                            audio_q_dur_ms, video_q_dur_ms);
                     if (is->audioq.nb_packets > 0)
                         packet_queue_flush(&is->audioq);
                     if (is->videoq.nb_packets > 0)
                         packet_queue_flush(&is->videoq);
-                    // flush 递增了 serial，当前 pkt 的 serial 已过时，丢弃并重新取包
-                    av_packet_unref(pkt);
-                    continue;
+                    // 不 continue、不 unref：当前关键帧包走下方正常入队，
+                    // packet_queue_put 自动以新 serial 打标，成为解码器重启点
                 }
             }
             
@@ -5917,6 +5989,16 @@ int ffp_is_paused_l(FFPlayer *ffp)
         return 1;
 
     return is->paused;
+}
+
+int ffp_is_realtime_l(FFPlayer *ffp)
+{
+    assert(ffp);
+    VideoState *is = ffp->is;
+    if (!is)
+        return 0;
+
+    return is->realtime;
 }
 
 int ffp_stop_l(FFPlayer *ffp)
