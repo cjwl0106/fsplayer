@@ -4207,6 +4207,12 @@ static int read_thread(void *arg)
     int init_ijkmeta = 0;
     int64_t icy_last_update_time = 0;
     int fatal_conn_error_notified = 0; /* 连接级致命错误只上报一次，防重复 FFP_MSG_ERROR */
+    /* [PktStat] 收包统计：每帧打印关键信息 + 每秒聚合一次 */
+    int64_t stat_last_ms = 0;
+    int stat_v_pkt = 0, stat_a_pkt = 0, stat_v_key = 0;
+    int64_t stat_bytes = 0;
+    int64_t stat_v_gap_ms = 0, stat_a_gap_ms = 0;
+    int64_t prev_v_pts = AV_NOPTS_VALUE, prev_a_pts = AV_NOPTS_VALUE;
     
     if (!wait_mutex) {
         av_log(NULL, AV_LOG_FATAL, "SDL_CreateMutex(): %s\n", SDL_GetError());
@@ -4820,6 +4826,58 @@ static int read_thread(void *arg)
             //continue;
         } else {
             is->eof = 0;
+
+            /* ===== [PktStat] 每帧关键信息 + 每秒收包统计（仅日志开到 Debug 级才生效） ===== */
+            if (av_log_get_level() >= AV_LOG_DEBUG) {
+                int is_audio = (pkt->stream_index == is->audio_stream);
+                int is_video = (pkt->stream_index == is->video_stream);
+                AVStream *st = ic->streams[pkt->stream_index];
+                double pkt_ms = (st && st->time_base.den > 0 && pkt->pts != AV_NOPTS_VALUE)
+                        ? pkt->pts * av_q2d(st->time_base) * 1000 : -1;
+                int is_key = !!(pkt->flags & AV_PKT_FLAG_KEY);
+                int64_t pkt_bytes = pkt->size;
+
+                ALOGD("[PktStat] recv %s pts=%.3f dts=%.3f size=%lld key=%d%s",
+                      is_audio ? "audio" : "video",
+                      pkt_ms / 1000.0,
+                      (pkt->dts != AV_NOPTS_VALUE && st && st->time_base.den > 0)
+                              ? pkt->dts * av_q2d(st->time_base) : -1.0,
+                      (long long)pkt_bytes, is_key,
+                      (pkt->flags & AV_PKT_FLAG_CORRUPT) ? " CORRUPT" : "");
+
+                int64_t now_ms = av_gettime_relative() / 1000;
+                if (is_audio) {
+                    stat_a_pkt++;
+                    /* 音频 pts 间隔（ms，按流 time_base 换算），粗略校验丢帧 */
+                    if (prev_a_pts != AV_NOPTS_VALUE && pkt_ms > 0 && pkt_ms > prev_a_pts)
+                        stat_a_gap_ms += (int64_t)(pkt_ms - prev_a_pts);
+                    prev_a_pts = pkt_ms > 0 ? (int64_t)pkt_ms : prev_a_pts;
+                } else if (is_video) {
+                    stat_v_pkt++;
+                    if (is_key) stat_v_key++;
+                    if (prev_v_pts != AV_NOPTS_VALUE && pkt_ms > 0 && pkt_ms > prev_v_pts)
+                        stat_v_gap_ms += (int64_t)(pkt_ms - prev_v_pts);
+                    prev_v_pts = pkt_ms > 0 ? (int64_t)pkt_ms : prev_v_pts;
+                }
+                stat_bytes += pkt_bytes;
+
+                if (stat_last_ms == 0) {
+                    /* 首包：只对齐统计窗口起点，不打印（否则窗口近乎为空） */
+                    stat_last_ms = now_ms;
+                } else if (now_ms - stat_last_ms >= 1000) {
+                    int total = stat_v_pkt + stat_a_pkt;
+                    av_log(ffp, AV_LOG_INFO,
+                           "[PktStat] 1s统计: video %d 包(关键帧 %d), audio %d 包, 总计 %d 包, %lld KB/s, v_pts推进 %.0f ms, a_pts推进 %.0f ms\n",
+                           stat_v_pkt, stat_v_key, stat_a_pkt, total,
+                           (long long)(stat_bytes / 1024),
+                           (double)stat_v_gap_ms, (double)stat_a_gap_ms);
+                    stat_v_pkt = stat_a_pkt = stat_v_key = 0;
+                    stat_bytes = 0;
+                    stat_v_gap_ms = stat_a_gap_ms = 0;
+                    stat_last_ms = now_ms;
+                }
+            }
+            /* ===== [PktStat] end ===== */
 
             // 实时流：消费端停摆（音频输出被系统压制 / 播放器被暂停）时，
             // 继续喂包只会让队列以实时速度堆积，进而在下方触发
