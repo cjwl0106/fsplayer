@@ -31,7 +31,6 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>  /* CACurrentMediaTime，输出停摆心跳用单调钟 */
 #include "ijksdl/ijksdl_aout.h"
-#include <libavutil/log.h>
 
 #define kIJKAudioQueueNumberBuffers (3)
 
@@ -49,15 +48,15 @@
 
 @implementation FSSDLAudioQueueWeakHolder
 - (void)dealloc {
-    av_log(NULL, AV_LOG_DEBUG, "FSSDLAudioQueueWeakHolder dealloc\n");
+    ALOGD("FSSDLAudioQueueWeakHolder dealloc\n");
 }
 @end
 
 @implementation FSSDLAudioQueueController {
     AudioQueueRef _audioQueueRef;
     AudioQueueBufferRef _audioQueueBufferRefArray[kIJKAudioQueueNumberBuffers];
-    BOOL _isPaused;
-    BOOL _isStopped;
+    _Atomic(BOOL) _isPaused;
+    _Atomic(BOOL) _isStopped;
 
     volatile BOOL _isAborted;
     NSRecursiveLock *_lock;
@@ -94,7 +93,7 @@
     }
     
     /* Get the current format */
-    AudioStreamBasicDescription streamDescription;
+    AudioStreamBasicDescription streamDescription = {0};
     FSSDLGetAudioStreamBasicDescriptionFromSpec(aSpec, &streamDescription);
     
     FSSDLCalculateAudioSpec(aSpec);
@@ -106,7 +105,6 @@
     
     FSSDLAudioQueueWeakHolder *weakHolder = [[FSSDLAudioQueueWeakHolder alloc] init];
     weakHolder.controller = self;
-    _weakHolder = weakHolder;
     
     // WeakHolder引用计数+1
     void *retainWeakHolder = (void *)CFRetain((__bridge CFTypeRef)weakHolder);
@@ -120,6 +118,7 @@
                                           0,
                                           &audioQueueRef);
     if (status != noErr) {
+        CFRelease(retainWeakHolder);
         if (outErr) *outErr = [NSError errorWithDomain:@"fsplayer.audioqueue" code:5 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"AudioQueueNewOutput failed:%d",status]}];
         return NO;
     }
@@ -131,33 +130,56 @@
     propValue = kAudioQueueTimePitchAlgorithm_Spectral;
     AudioQueueSetProperty(audioQueueRef, kAudioQueueProperty_TimePitchAlgorithm, &propValue, sizeof(propValue));
     
-    status = AudioQueueStart(audioQueueRef, NULL);
-    if (status != noErr) {
-        if (outErr) *outErr = [NSError errorWithDomain:@"fsplayer.audioqueue" code:6 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"AudioQueueStart failed:%d",status]}];
-        return NO;
-    }
-    
-    _audioQueueRef = audioQueueRef;
-    _lastRenderCallbackAt = CACurrentMediaTime();
-
-    for (int i = 0;i < kIJKAudioQueueNumberBuffers; i++)
-    {
-        AudioQueueAllocateBuffer(audioQueueRef, aSpec.size, &_audioQueueBufferRefArray[i]);
-        if (_audioQueueBufferRefArray[i] && _audioQueueBufferRefArray[i]->mAudioData) {
-            _audioQueueBufferRefArray[i]->mAudioDataByteSize = aSpec.size;
-            memset(_audioQueueBufferRefArray[i]->mAudioData, 0, aSpec.size);
-            AudioQueueEnqueueBuffer(audioQueueRef, _audioQueueBufferRefArray[i], 0, NULL);
+    _isPaused = YES;
+    for (int i = 0; i < kIJKAudioQueueNumberBuffers; i++) {
+        AudioQueueBufferRef buffer = NULL;
+        status = AudioQueueAllocateBuffer(audioQueueRef, aSpec.size, &buffer);
+        if (status == noErr && (!buffer || !buffer->mAudioData))
+            status = kAudioQueueErr_InvalidBuffer;
+        if (status == noErr) {
+            buffer->mAudioDataByteSize = aSpec.size;
+            memset(buffer->mAudioData, 0, aSpec.size);
+            status = AudioQueueEnqueueBuffer(audioQueueRef, buffer, 0, NULL);
         }
+        if (status != noErr) {
+            if (outErr) *outErr = [NSError errorWithDomain:@"fsplayer.audioqueue" code:7 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"AudioQueue buffer setup failed:%d",status]}];
+            goto fail;
+        }
+        _audioQueueBufferRefArray[i] = buffer;
     }
 
     _spec = aSpec;
     _isStopped = NO;
+    status = AudioQueueStart(audioQueueRef, NULL);
+    _isPaused = status != noErr;
+#if TARGET_OS_IOS
+    // iOS can deny playback while prepare finishes in the background. Keep
+    // the negotiated format and buffers so play can start this queue on resume.
+    if (status == AVAudioSessionErrorCodeCannotStartPlaying ||
+        status == AVAudioSessionErrorCodeUnspecified) {
+        ALOGW("AudioQueueStart deferred (%d)\n", (int)status);
+        status = noErr;
+    }
+#endif
+    if (status != noErr) {
+        if (outErr) *outErr = [NSError errorWithDomain:@"fsplayer.audioqueue" code:6 userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"AudioQueueStart failed:%d",status]}];
+        goto fail;
+    }
 
     _lock = [[NSRecursiveLock alloc] init];
+    _weakHolder = weakHolder;
+    _audioQueueRef = audioQueueRef;
+    _lastRenderCallbackAt = CACurrentMediaTime();
 
     [self observeAudioSessionEvents];
 
     return YES;
+
+fail:
+    AudioQueueDispose(audioQueueRef, true);
+    CFRelease(retainWeakHolder);
+    _spec = nil;
+    return NO;
 }
 
 // MARK: - 音频输出自愈（事件驱动，无轮询）
@@ -311,7 +333,6 @@
             self.spec.callback(self.spec.userdata, NULL, 0);
         }
         
-        _isPaused = NO;
 #if TARGET_OS_IOS
         if (_automaticallySetupAudioSession) {
             NSError *error = nil;
@@ -326,6 +347,7 @@
         }
 #endif
         OSStatus status = AudioQueueStart(_audioQueueRef, NULL);
+        _isPaused = status != noErr;
         if (status != noErr) {
             ALOGE("AudioQueueStart failed (%d)\n", (int)status);
         }
